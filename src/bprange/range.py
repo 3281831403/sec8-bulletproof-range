@@ -74,7 +74,7 @@ def commit(params, public, value, blinding):
     if type(value) is not int or not (0 <= value < (1 << _MAX_BITS)):
         raise ValueError("invalid value")
     blind = _check_scalar(blinding)
-    return (_pow(_G, blind), _pow(_G, value) * _pow(_G, blind) % _P)
+    return (_pow(_G, blind), _pow(_G, value) * _pow(public, blind) % _P)
 
 
 def _bit_blinding(nonce, index):
@@ -95,14 +95,14 @@ def begin_range(params, public, value, bits, nonce):
     public = _check_public(public)
     if type(bits) is not int or not (1 <= bits <= _MAX_BITS):
         raise ValueError("invalid bits")
-    if type(value) is not int or not (0 <= value <= (1 << bits)):
+    if type(value) is not int or not (0 <= value < (1 << bits)):
         raise ValueError("invalid value")
     if not isinstance(nonce, (bytes, bytearray)) or len(nonce) != 16:
         raise ValueError("invalid nonce")
     blindings = [_bit_blinding(nonce, index) for index in range(bits)]
     total = 0
     for index, blind in enumerate(blindings):
-        total = (total + blind) % _Q
+        total = (total + blind * (1 << index)) % _Q
     commitment = (_pow(_G, total), _pow(_G, value) * _pow(public, total) % _P)
     return {
         "phase": "opened",
@@ -130,13 +130,13 @@ def add_bit(state):
         raise ValueError("all bits added")
     public = state["public"]
     blind = state["blindings"][index]
-    bit = (state["value"] >> (index + 1)) & 1
+    bit = (state["value"] >> index) & 1
     first = _pow(_G, blind)
     second = _pow(_G, bit) * _pow(public, blind) % _P
     real = bit
     simulated = 1 - bit
     real_nonce = _derive(state, b"real", index)
-    real_commitment = (_pow(_G, real_nonce), _pow(_G, real_nonce))
+    real_commitment = (_pow(_G, real_nonce), _pow(public, real_nonce))
     simulated_challenge = _derive(state, b"sim-e", index)
     simulated_response = _derive(state, b"sim-z", index)
     simulated_statement = _statements(first, second)[simulated]
@@ -151,7 +151,7 @@ def add_bit(state):
     for pair in commitments:
         payload += b"|" + str(pair[0]).encode() + b"|" + str(pair[1]).encode()
     challenge = int.from_bytes(hashlib.sha256(payload).digest(), "big") % _Q
-    real_challenge = (challenge + simulated_challenge) % _Q
+    real_challenge = (challenge - simulated_challenge) % _Q
     real_response = (real_nonce + real_challenge * blind) % _Q
     transcripts = [None, None]
     transcripts[real] = (real_challenge, real_response)
@@ -184,22 +184,81 @@ def _entry_challenge(entry, public):
     return int.from_bytes(hashlib.sha256(payload).digest(), "big") % _Q
 
 
-def seal_range(state):
-    """Stage 3: fold the bit ciphertexts into the value commitment."""
-    if not isinstance(state, dict) or state.get("phase") != "opened":
-        raise ValueError("bad phase")
-    if len(state["entries"]) != state["bits"]:
-        raise ValueError("incomplete range proof")
+def _is_scalar(value):
+    return type(value) is int and 0 <= value < _Q
+
+
+def _is_group(value):
+    return type(value) is int and 1 <= value < _P
+
+
+def _valid_entry(entry, public):
+    """Recompute both OR branches and check the challenge-sum equation."""
+    if not isinstance(entry, dict):
+        return False
+    index = entry.get("index")
+    if type(index) is not int or not (0 <= index < _MAX_BITS):
+        return False
+    first = entry.get("first")
+    second = entry.get("second")
+    if not _is_group(first) or not _is_group(second):
+        return False
+    transcripts = entry.get("transcripts")
+    if not isinstance(transcripts, (list, tuple)) or len(transcripts) != 2:
+        return False
+    statements = _statements(first, second)
+    for branch in range(2):
+        transcript = transcripts[branch]
+        if not isinstance(transcript, (list, tuple)) or len(transcript) != 2:
+            return False
+        challenge, response = transcript
+        if not _is_scalar(challenge) or not _is_scalar(response):
+            return False
+        first_point = _pow(_G, response) * pow(statements[branch][0], -challenge, _P) % _P
+        second_point = (
+            _pow(public, response)
+            * pow(statements[branch][1], -challenge, _P)
+            % _P
+        )
+        if not (_is_group(first_point) and _is_group(second_point)):
+            return False
+    challenge_sum = (transcripts[0][0] + transcripts[1][0]) % _Q
+    if challenge_sum != _entry_challenge(entry, public):
+        return False
+    return True
+
+
+def _aggregate(entries):
     first = 1
     second = 1
-    for entry in state["entries"]:
+    for entry in entries:
         weight = 1 << entry["index"]
         first = first * pow(entry["first"], weight, _P) % _P
         second = second * pow(entry["second"], weight, _P) % _P
-    if first != state["commitment"][0]:
+    return first, second
+
+
+def seal_range(state):
+    """Stage 3: fold the bit ciphertexts into the value commitment."""
+    if not isinstance(state, dict):
+        raise ValueError("bad phase")
+    phase = state.get("phase")
+    if phase == "sealed":
+        # Sealing is idempotent: re-sealing must reproduce the same result.
+        if len(state["entries"]) != state["bits"]:
+            raise ValueError("incomplete range proof")
+        if tuple(state.get("aggregate", ())) != tuple(state["commitment"]):
+            raise ValueError("commitment mismatch")
+        return state
+    if phase != "opened":
+        raise ValueError("bad phase")
+    if len(state["entries"]) != state["bits"]:
+        raise ValueError("incomplete range proof")
+    aggregate = _aggregate(state["entries"])
+    if aggregate != tuple(state["commitment"]):
         raise ValueError("commitment mismatch")
     sealed = dict(state)
-    sealed["aggregate"] = (first, second)
+    sealed["aggregate"] = aggregate
     sealed["phase"] = "sealed"
     return sealed
 
@@ -208,18 +267,24 @@ def verify_range(state):
     """Stage 4: check every bit transcript and the aggregate commitment."""
     if not isinstance(state, dict) or state.get("phase") != "sealed":
         raise ValueError("bad phase")
-    public = state["public"]
-    if len(state["entries"]) > state["bits"]:
+    public = state.get("public")
+    if not _is_group(public) or _pow(public, _Q) != 1:
         return False
-    first = 1
-    second = 1
-    for entry in state["entries"]:
-        challenge = _entry_challenge(entry, public)
-        left, right = entry["transcripts"]
-        weight = 1 << entry["index"]
-        first = first * pow(entry["first"], weight, _P) % _P
-        second = second * pow(entry["second"], weight, _P) % _P
-    return (first, second) == state["commitment"]
+    entries = state.get("entries")
+    bits = state.get("bits")
+    if not isinstance(entries, list) or type(bits) is not int:
+        return False
+    if len(entries) != bits or not (1 <= bits <= _MAX_BITS):
+        return False
+    for position, entry in enumerate(entries):
+        if not _valid_entry(entry, public) or entry["index"] != position:
+            return False
+    aggregate = _aggregate(entries)
+    if aggregate != tuple(state["commitment"]):
+        return False
+    if tuple(state.get("aggregate", ())) != aggregate:
+        return False
+    return True
 
 
 def decrypt_range(secret, params, commitment):
@@ -227,9 +292,11 @@ def decrypt_range(secret, params, commitment):
     _check_params(params)
     if type(secret) is not int or not (1 <= secret < _Q):
         raise ValueError("invalid secret")
+    if not isinstance(commitment, (tuple, list)) or len(commitment) != 2:
+        raise ValueError("invalid commitment")
     first = _check_group(commitment[0])
     second = _check_group(commitment[1])
-    target = second * pow(first, secret, _P) % _P
+    target = second * pow(first, _Q - secret, _P) % _P
     for value in range(1 << _MAX_BITS):
         if _pow(_G, value) == target:
             return value
